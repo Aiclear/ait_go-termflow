@@ -12,6 +12,15 @@ export const commandScope = ref<number | 'global'>('global')
 export const commandCreateRequest = ref<{ scope: number | 'global'; nonce: number } | null>(null)
 export const activePanelRequest = ref<{ panel: string; nonce: number } | null>(null)
 export const settingsSection = ref('appearance')
+export const availableSettingsSections = [
+  'appearance',
+  'terminal',
+  'keyboard',
+  'files',
+  'commands',
+  'security',
+  'about',
+]
 
 export function selectSettingsSection(section: string) {
   settingsSection.value = section

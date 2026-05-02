@@ -9,18 +9,89 @@ import FileWorkbench from './components/files/FileWorkbench.vue'
 import SettingsWorkbench from './components/settings/SettingsWorkbench.vue'
 import TerminalArea from './components/terminal/TerminalArea.vue'
 import { dispatchFileDrop } from './stores/fileDrops'
-import { openSession } from './stores/sessions'
+import { openSession, sessions, activeSessionId, closeSession } from './stores/sessions'
 import { applySettings } from './stores/uiSettings'
+import { connections, detectedHosts } from './stores/connections'
+import { matchShortcut } from './stores/keyboardShortcuts'
 import type { Connection } from './stores/connections'
 
 applySettings()
 
+function handleGlobalKeydown(event: KeyboardEvent) {
+  const target = event.target as HTMLElement
+
+  if (matchShortcut(event, 'tab.new')) {
+    event.preventDefault()
+    event.stopPropagation()
+    handleNewTab()
+    return
+  }
+
+  if (matchShortcut(event, 'tab.close')) {
+    event.preventDefault()
+    event.stopPropagation()
+    handleCloseTab()
+    return
+  }
+
+  if (matchShortcut(event, 'tab.next')) {
+    event.preventDefault()
+    event.stopPropagation()
+    handleNextTab()
+    return
+  }
+
+  if (matchShortcut(event, 'tab.prev')) {
+    event.preventDefault()
+    event.stopPropagation()
+    handlePrevTab()
+    return
+  }
+}
+
+function handleNewTab() {
+  const availableConnections: Connection[] = [
+    ...connections.value,
+    ...detectedHosts.value,
+  ]
+
+  if (availableConnections.length > 0) {
+    handleConnect(availableConnections[0])
+  }
+}
+
+function handleCloseTab() {
+  if (activeSessionId.value && sessions.value.length > 0) {
+    closeSession(activeSessionId.value)
+  }
+}
+
+function handleNextTab() {
+  if (sessions.value.length <= 1) return
+  const currentIndex = sessions.value.findIndex(s => s.id === activeSessionId.value)
+  if (currentIndex !== -1) {
+    const nextIndex = (currentIndex + 1) % sessions.value.length
+    activeSessionId.value = sessions.value[nextIndex].id
+  }
+}
+
+function handlePrevTab() {
+  if (sessions.value.length <= 1) return
+  const currentIndex = sessions.value.findIndex(s => s.id === activeSessionId.value)
+  if (currentIndex !== -1) {
+    const prevIndex = (currentIndex - 1 + sessions.value.length) % sessions.value.length
+    activeSessionId.value = sessions.value[prevIndex].id
+  }
+}
+
 onMounted(() => {
   OnFileDrop((x, y, paths) => dispatchFileDrop(x, y, paths), false)
+  window.addEventListener('keydown', handleGlobalKeydown)
 })
 
 onUnmounted(() => {
   OnFileDropOff()
+  window.removeEventListener('keydown', handleGlobalKeydown)
 })
 
 async function handleConnect(conn: Connection) {
