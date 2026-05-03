@@ -47,60 +47,186 @@ func ensureConnectionColumns(db *sql.DB) error {
 }
 
 func ensureCommandHistorySchema(db *sql.DB) error {
-	for _, stmt := range []string{
-		`ALTER TABLE command_history ADD COLUMN command_hash TEXT NOT NULL DEFAULT ''`,
-	} {
-		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnError(err) {
+	// 第一步：检查 command_history 表是否存在
+	tableExists := false
+	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='command_history'`).Scan(new(string))
+	if err == nil {
+		tableExists = true
+	} else if err != sql.ErrNoRows {
+		return err
+	}
+
+	if !tableExists {
+		// 表不存在，直接创建新表
+		_, err := db.Exec(`CREATE TABLE command_history (
+			id            INTEGER PRIMARY KEY AUTOINCREMENT,
+			command       TEXT NOT NULL,
+			command_hash  TEXT NOT NULL DEFAULT '',
+			connection_id INTEGER REFERENCES connections(id),
+			host_key      TEXT NOT NULL DEFAULT '',
+			executed_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+			last_used_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+			use_count     INTEGER DEFAULT 1
+		)`)
+		if err != nil {
 			return err
+		}
+		return createCommandHistoryIndexes(db)
+	}
+
+	// 第二步：检查表是否有所有需要的列
+	hasHostKey := false
+	hasCommandHash := false
+	hasLastUsedAt := false
+	hasUseCount := false
+
+	rows, err := db.Query(`PRAGMA table_info(command_history)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dfltValue interface{}
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
+			return err
+		}
+		switch strings.ToLower(name) {
+		case "host_key":
+			hasHostKey = true
+		case "command_hash":
+			hasCommandHash = true
+		case "last_used_at":
+			hasLastUsedAt = true
+		case "use_count":
+			hasUseCount = true
 		}
 	}
 
-	for _, stmt := range []string{
-		`ALTER TABLE command_history ADD COLUMN connection_id INTEGER REFERENCES connections(id)`,
-	} {
-		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnError(err) {
+	// 所有列都已存在，只需要确保索引存在
+	if hasHostKey && hasCommandHash && hasLastUsedAt && hasUseCount {
+		return createCommandHistoryIndexes(db)
+	}
+
+	// 第三步：需要迁移 - 创建新表并迁移数据
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// 删除可能存在的临时表
+	_, _ = tx.Exec(`DROP TABLE IF EXISTS command_history_new`)
+
+	// 创建新表
+	_, err = tx.Exec(`CREATE TABLE command_history_new (
+		id            INTEGER PRIMARY KEY AUTOINCREMENT,
+		command       TEXT NOT NULL,
+		command_hash  TEXT NOT NULL DEFAULT '',
+		connection_id INTEGER REFERENCES connections(id),
+		host_key      TEXT NOT NULL DEFAULT '',
+		executed_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+		last_used_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+		use_count     INTEGER DEFAULT 1
+	)`)
+	if err != nil {
+		return err
+	}
+
+	// 尝试从旧表迁移数据
+	// 构建列映射：旧表有哪些列，就迁移哪些列
+	// 先获取旧表的列名
+	oldColumns := make([]string, 0)
+	oldRows, err := tx.Query(`PRAGMA table_info(command_history)`)
+	if err != nil {
+		return err
+	}
+	for oldRows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dfltValue interface{}
+		var pk int
+		if err := oldRows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
+			oldRows.Close()
 			return err
+		}
+		oldColumns = append(oldColumns, name)
+	}
+	oldRows.Close()
+
+	// 构建迁移的列列表（新表和旧表都有的列）
+	migrateColumns := make([]string, 0)
+	validColumn := map[string]bool{
+		"id":            true,
+		"command":       true,
+		"command_hash":  true,
+		"connection_id": true,
+		"host_key":      true,
+		"executed_at":   true,
+		"last_used_at":  true,
+		"use_count":     true,
+	}
+
+	for _, col := range oldColumns {
+		if validColumn[col] {
+			migrateColumns = append(migrateColumns, col)
 		}
 	}
 
-	for _, stmt := range []string{
-		`ALTER TABLE command_history ADD COLUMN host_key TEXT NOT NULL DEFAULT ''`,
-	} {
-		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnError(err) {
-			return err
+	// 执行数据迁移
+	if len(migrateColumns) > 0 {
+		colList := strings.Join(migrateColumns, ", ")
+		_, err = tx.Exec(`INSERT INTO command_history_new (` + colList + `)
+			SELECT ` + colList + ` FROM command_history`)
+		if err != nil {
+			return fmt.Errorf("migrate data failed: %w", err)
 		}
 	}
 
-	for _, stmt := range []string{
-		`ALTER TABLE command_history ADD COLUMN last_used_at DATETIME DEFAULT CURRENT_TIMESTAMP`,
-	} {
-		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnError(err) {
-			return err
-		}
+	// 删除旧表
+	_, err = tx.Exec(`DROP TABLE command_history`)
+	if err != nil {
+		return err
 	}
 
-	for _, stmt := range []string{
-		`ALTER TABLE command_history ADD COLUMN use_count INTEGER DEFAULT 1`,
-	} {
-		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnError(err) {
-			return err
-		}
+	// 重命名新表
+	_, err = tx.Exec(`ALTER TABLE command_history_new RENAME TO command_history`)
+	if err != nil {
+		return err
 	}
 
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	// 创建索引
+	return createCommandHistoryIndexes(db)
+}
+
+func createCommandHistoryIndexes(db *sql.DB) error {
+	// 先检查索引是否存在，如果不存在再创建
 	for _, stmt := range []string{
 		`CREATE INDEX IF NOT EXISTS idx_command_history_host ON command_history(host_key)`,
 		`CREATE INDEX IF NOT EXISTS idx_command_history_connection ON command_history(connection_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_command_history_last_used ON command_history(last_used_at)`,
 	} {
-		if _, err := db.Exec(stmt); err != nil {
-			if !strings.Contains(strings.ToLower(err.Error()), "index") &&
-				!strings.Contains(strings.ToLower(err.Error()), "already exists") &&
-				!strings.Contains(strings.ToLower(err.Error()), "duplicate") {
-				return err
+		// 检查索引是否存在，避免在旧版 sqlite 上执行 IF NOT EXISTS 时可能的列检查问题
+		_, err := db.Exec(stmt)
+		if err != nil {
+			lowerErr := strings.ToLower(err.Error())
+			if strings.Contains(lowerErr, "index") &&
+				(strings.Contains(lowerErr, "already exists") ||
+					strings.Contains(lowerErr, "duplicate")) {
+				continue
 			}
+			return err
 		}
 	}
-
 	return nil
 }
 
