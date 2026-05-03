@@ -46,8 +46,83 @@ func ensureConnectionColumns(db *sql.DB) error {
 	return nil
 }
 
+func ensureCommandHistorySchema(db *sql.DB) error {
+	for _, stmt := range []string{
+		`ALTER TABLE command_history ADD COLUMN command_hash TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnError(err) {
+			return err
+		}
+	}
+
+	for _, stmt := range []string{
+		`ALTER TABLE command_history ADD COLUMN connection_id INTEGER REFERENCES connections(id)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnError(err) {
+			return err
+		}
+	}
+
+	for _, stmt := range []string{
+		`ALTER TABLE command_history ADD COLUMN host_key TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnError(err) {
+			return err
+		}
+	}
+
+	for _, stmt := range []string{
+		`ALTER TABLE command_history ADD COLUMN last_used_at DATETIME DEFAULT CURRENT_TIMESTAMP`,
+	} {
+		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnError(err) {
+			return err
+		}
+	}
+
+	for _, stmt := range []string{
+		`ALTER TABLE command_history ADD COLUMN use_count INTEGER DEFAULT 1`,
+	} {
+		if _, err := db.Exec(stmt); err != nil && !isDuplicateColumnError(err) {
+			return err
+		}
+	}
+
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_command_history_host ON command_history(host_key)`,
+		`CREATE INDEX IF NOT EXISTS idx_command_history_connection ON command_history(connection_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_command_history_last_used ON command_history(last_used_at)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			if !strings.Contains(strings.ToLower(err.Error()), "index") &&
+				!strings.Contains(strings.ToLower(err.Error()), "already exists") &&
+				!strings.Contains(strings.ToLower(err.Error()), "duplicate") {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func ensureAppSettingsTable(db *sql.DB) error {
+	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS app_settings (
+		key           TEXT PRIMARY KEY,
+		value         TEXT NOT NULL,
+		updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`)
+	return err
+}
+
 func isDuplicateColumnError(err error) bool {
-	return err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate column")
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "duplicate column") ||
+		strings.Contains(lower, "duplicate column name") ||
+		strings.Contains(lower, "already exists:") ||
+		(strings.Contains(lower, "no such column") == false &&
+			strings.Contains(lower, "column") && strings.Contains(lower, "exists"))
 }
 
 func New(path string) (*Store, error) {
@@ -55,14 +130,27 @@ func New(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, err
 	}
+
 	if err := ensureConnectionColumns(db); err != nil {
 		db.Close()
 		return nil, err
 	}
+
+	if err := ensureAppSettingsTable(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+
+	if err := ensureCommandHistorySchema(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+
 	return &Store{db: db}, nil
 }
 
@@ -312,14 +400,25 @@ func (s *Store) SaveCommandHistoryItem(command string, connectionID int64, hostK
 	}
 	defer tx.Rollback()
 
-	_, err = tx.Exec(`INSERT INTO command_history
-		(command, command_hash, connection_id, host_key, executed_at, last_used_at, use_count)
-		VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
-		ON CONFLICT(host_key, command_hash) DO UPDATE SET
-		last_used_at = CURRENT_TIMESTAMP,
-		use_count = use_count + 1,
-		connection_id = excluded.connection_id`,
-		command, cmdHash, connectionID, hostKey)
+	var existingID int64
+	err = tx.QueryRow(`SELECT id FROM command_history
+		WHERE host_key = ? AND command = ?`,
+		hostKey, command).Scan(&existingID)
+
+	if err == nil {
+		_, err = tx.Exec(`UPDATE command_history
+			SET last_used_at = CURRENT_TIMESTAMP,
+				use_count = use_count + 1,
+				connection_id = ?
+			WHERE id = ?`,
+			connectionID, existingID)
+	} else if err == sql.ErrNoRows {
+		_, err = tx.Exec(`INSERT INTO command_history
+			(command, command_hash, connection_id, host_key, executed_at, last_used_at, use_count)
+			VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)`,
+			command, cmdHash, connectionID, hostKey)
+	}
+
 	if err != nil {
 		return err
 	}
