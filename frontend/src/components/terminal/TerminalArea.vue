@@ -189,6 +189,141 @@ onUnmounted(() => {
 
 <template>
   <div class="term-area" :style="terminalStyle">
+    <div class="group-menu-wrap" ref="groupMenuRef">
+      <button
+        :class="['group-btn', { active: groupMenuOpen, hasGroup: !!activeGroup }]"
+        :style="activeGroup ? { borderColor: activeGroup.color } : {}"
+        :title="activeGroup ? `Broadcast Group: ${activeGroup.name}` : 'Manage broadcast groups'"
+        :disabled="connectedSessions.length < 2"
+        @click="toggleGroupMenu"
+      >
+        <span v-if="activeGroup" class="group-dot" :style="{ background: activeGroup.color }"></span>
+        <span v-else>📡</span>
+      </button>
+      <div v-if="groupMenuOpen" class="group-menu">
+        <div class="group-menu-header">
+          <span class="menu-title">Broadcast Groups</span>
+          <span class="menu-hint">Requires 2+ connected sessions</span>
+        </div>
+
+        <div v-if="activeGroup" class="group-menu-section">
+          <div class="section-label">Active Group</div>
+          <div class="group-item active-group-item">
+            <span class="group-color-dot" :style="{ background: activeGroup.color }"></span>
+            <div class="group-info">
+              <span class="group-name">{{ activeGroup.name }}</span>
+              <span class="group-count">{{ getActiveGroupMembers().length }} sessions</span>
+            </div>
+            <button
+              class="group-action-btn"
+              title="Leave group"
+              @click.stop="handleRemoveFromGroup"
+            >
+              ✕
+            </button>
+          </div>
+          <div class="group-members-list">
+            <div
+              v-for="member in getActiveGroupMembers()"
+              :key="member!.id"
+              class="group-member-item"
+            >
+              <span class="member-dot" :class="`env-${member!.env}`"></span>
+              <span class="member-name">{{ member!.connectionName }}</span>
+              <span
+                v-if="isSessionBroadcastEnabled(member!.id)"
+                class="member-status"
+                title="Broadcast enabled"
+              >
+                📡
+              </span>
+              <span
+                v-else
+                class="member-status muted"
+                title="Broadcast disabled"
+              >
+                🔇
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="broadcastGroups.length > 0" class="group-menu-section">
+          <div class="section-label">Existing Groups</div>
+          <div
+            v-for="group in broadcastGroups"
+            :key="group.id"
+            class="group-item"
+          >
+            <span class="group-color-dot" :style="{ background: group.color }"></span>
+            <template v-if="editingGroupId === group.id">
+              <input
+                v-model="editingGroupName"
+                class="group-name-input"
+                @keyup.enter="saveEditGroup"
+                @keyup.esc="cancelEditGroup"
+                @click.stop
+                autofocus
+              />
+              <button class="group-action-btn" title="Save" @click.stop="saveEditGroup">✓</button>
+              <button class="group-action-btn" title="Cancel" @click.stop="cancelEditGroup">✕</button>
+            </template>
+            <template v-else>
+              <div class="group-info" @click="handleAddSessionToGroup(group.id)">
+                <span class="group-name">{{ group.name }}</span>
+                <span class="group-count">{{ group.sessionIds.length }} sessions</span>
+              </div>
+              <button
+                v-if="activeSessionId && sessionInGroup(activeSessionId, group.id)"
+                class="group-action-btn"
+                title="Current"
+                disabled
+              >
+                ●
+              </button>
+              <button
+                class="group-action-btn"
+                title="Rename group"
+                @click.stop="startEditGroup(group.id, group.name)"
+              >
+                ✎
+              </button>
+              <button
+                class="group-action-btn danger"
+                title="Delete group"
+                @click.stop="handleDeleteGroup(group.id)"
+              >
+                🗑
+              </button>
+            </template>
+          </div>
+        </div>
+
+        <div class="group-menu-section">
+          <div class="section-label">Create New Group</div>
+          <div class="create-group-row">
+            <input
+              v-model="newGroupName"
+              class="group-name-input"
+              placeholder="Group name..."
+              @keyup.enter="handleCreateGroup"
+            />
+            <button
+              class="create-group-btn"
+              :disabled="connectedSessions.length < 2"
+              @click="handleCreateGroup"
+            >
+              + Create
+            </button>
+          </div>
+        </div>
+
+        <div v-if="connectedSessions.length < 2" class="group-menu-hint">
+          Open at least 2 connections to use broadcast groups
+        </div>
+      </div>
+    </div>
+
     <div class="tab-bar">
       <TerminalTab
         v-for="s in sessions"
@@ -203,140 +338,6 @@ onUnmounted(() => {
       </div>
       <div class="tab-spacer" />
       <div class="tab-actions">
-        <div class="group-menu-wrap" ref="groupMenuRef">
-          <button
-            :class="['tab-action-btn', 'group-btn', { active: groupMenuOpen, hasGroup: !!activeGroup }]"
-            :style="activeGroup ? { borderColor: activeGroup.color } : {}"
-            :title="activeGroup ? `Broadcast Group: ${activeGroup.name}` : 'Manage broadcast groups'"
-            :disabled="connectedSessions.length < 2"
-            @click="toggleGroupMenu"
-          >
-            <span v-if="activeGroup" class="group-dot" :style="{ background: activeGroup.color }"></span>
-            <span v-else>📡</span>
-          </button>
-          <div v-if="groupMenuOpen" class="group-menu">
-            <div class="group-menu-header">
-              <span class="menu-title">Broadcast Groups</span>
-              <span class="menu-hint">Requires 2+ connected sessions</span>
-            </div>
-
-            <div v-if="activeGroup" class="group-menu-section">
-              <div class="section-label">Active Group</div>
-              <div class="group-item active-group-item">
-                <span class="group-color-dot" :style="{ background: activeGroup.color }"></span>
-                <div class="group-info">
-                  <span class="group-name">{{ activeGroup.name }}</span>
-                  <span class="group-count">{{ getActiveGroupMembers().length }} sessions</span>
-                </div>
-                <button
-                  class="group-action-btn"
-                  title="Leave group"
-                  @click.stop="handleRemoveFromGroup"
-                >
-                  ✕
-                </button>
-              </div>
-              <div class="group-members-list">
-                <div
-                  v-for="member in getActiveGroupMembers()"
-                  :key="member!.id"
-                  class="group-member-item"
-                >
-                  <span class="member-dot" :class="`env-${member!.env}`"></span>
-                  <span class="member-name">{{ member!.connectionName }}</span>
-                  <span
-                    v-if="isSessionBroadcastEnabled(member!.id)"
-                    class="member-status"
-                    title="Broadcast enabled"
-                  >
-                    📡
-                  </span>
-                  <span
-                    v-else
-                    class="member-status muted"
-                    title="Broadcast disabled"
-                  >
-                    🔇
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div v-if="broadcastGroups.length > 0" class="group-menu-section">
-              <div class="section-label">Existing Groups</div>
-              <div
-                v-for="group in broadcastGroups"
-                :key="group.id"
-                class="group-item"
-              >
-                <span class="group-color-dot" :style="{ background: group.color }"></span>
-                <template v-if="editingGroupId === group.id">
-                  <input
-                    v-model="editingGroupName"
-                    class="group-name-input"
-                    @keyup.enter="saveEditGroup"
-                    @keyup.esc="cancelEditGroup"
-                    @click.stop
-                    autofocus
-                  />
-                  <button class="group-action-btn" title="Save" @click.stop="saveEditGroup">✓</button>
-                  <button class="group-action-btn" title="Cancel" @click.stop="cancelEditGroup">✕</button>
-                </template>
-                <template v-else>
-                  <div class="group-info" @click="handleAddSessionToGroup(group.id)">
-                    <span class="group-name">{{ group.name }}</span>
-                    <span class="group-count">{{ group.sessionIds.length }} sessions</span>
-                  </div>
-                  <button
-                    v-if="activeSessionId && sessionInGroup(activeSessionId, group.id)"
-                    class="group-action-btn"
-                    title="Current"
-                    disabled
-                  >
-                    ●
-                  </button>
-                  <button
-                    class="group-action-btn"
-                    title="Rename group"
-                    @click.stop="startEditGroup(group.id, group.name)"
-                  >
-                    ✎
-                  </button>
-                  <button
-                    class="group-action-btn danger"
-                    title="Delete group"
-                    @click.stop="handleDeleteGroup(group.id)"
-                  >
-                    🗑
-                  </button>
-                </template>
-              </div>
-            </div>
-
-            <div class="group-menu-section">
-              <div class="section-label">Create New Group</div>
-              <div class="create-group-row">
-                <input
-                  v-model="newGroupName"
-                  class="group-name-input"
-                  placeholder="Group name..."
-                  @keyup.enter="handleCreateGroup"
-                />
-                <button
-                  class="create-group-btn"
-                  :disabled="connectedSessions.length < 2"
-                  @click="handleCreateGroup"
-                >
-                  + Create
-                </button>
-              </div>
-            </div>
-
-            <div v-if="connectedSessions.length < 2" class="group-menu-hint">
-              Open at least 2 connections to use broadcast groups
-            </div>
-          </div>
-        </div>
         <button
           :class="['tab-action-btn', { active: splitMode }]"
           title="Split terminals"
@@ -467,38 +468,18 @@ onUnmounted(() => {
   flex-direction: column;
   height: 100%;
   overflow: hidden;
-}
-.tab-bar {
-  display: flex;
-  height: var(--tab-h);
-  background: var(--paper-tabbar);
-  border-bottom: 1.2px solid var(--faint);
-  overflow-x: auto;
-  flex-shrink: 0;
-  align-items: stretch;
   position: relative;
-  z-index: 100;
-}
-.tab-hint {
-  display: flex;
-  align-items: center;
-  padding: 0 16px;
-  color: var(--pencil);
-  font-size: 13px;
-}
-.tab-spacer { flex: 1; }
-.tab-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 10px;
-  flex-shrink: 0;
 }
 .group-menu-wrap {
-  position: relative;
+  position: absolute;
+  top: 0;
+  right: 10px;
   z-index: 1000;
+  display: flex;
+  align-items: center;
+  height: var(--tab-h);
 }
-.tab-action-btn {
+.group-btn {
   min-width: 26px;
   height: 26px;
   padding: 0 7px;
@@ -512,20 +493,20 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
 }
-.tab-action-btn:hover {
+.group-btn:hover:not(:disabled) {
   background: rgba(43,42,40,0.06);
   color: var(--ink);
 }
-.tab-action-btn:disabled {
+.group-btn:disabled {
   opacity: 0.35;
   cursor: not-allowed;
 }
-.tab-action-btn.active {
+.group-btn.active {
   background: var(--highlight);
   color: var(--ink);
   border: 1.2px solid var(--ink);
 }
-.tab-action-btn.group-btn.hasGroup {
+.group-btn.hasGroup {
   border: 1.5px solid;
   border-style: dashed;
 }
@@ -736,6 +717,58 @@ onUnmounted(() => {
   color: var(--pencil);
   opacity: 0.6;
   text-align: center;
+}
+.tab-bar {
+  display: flex;
+  height: var(--tab-h);
+  background: var(--paper-tabbar);
+  border-bottom: 1.2px solid var(--faint);
+  overflow-x: auto;
+  flex-shrink: 0;
+  align-items: stretch;
+}
+.tab-hint {
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  color: var(--pencil);
+  font-size: 13px;
+}
+.tab-spacer { flex: 1; }
+.tab-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px;
+  flex-shrink: 0;
+  margin-right: 36px;
+}
+.tab-action-btn {
+  min-width: 26px;
+  height: 26px;
+  padding: 0 7px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--pencil);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.tab-action-btn:hover {
+  background: rgba(43,42,40,0.06);
+  color: var(--ink);
+}
+.tab-action-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.tab-action-btn.active {
+  background: var(--highlight);
+  color: var(--ink);
+  border: 1.2px solid var(--ink);
 }
 .workspace {
   flex: 1;
