@@ -25,10 +25,22 @@ CREATE TABLE IF NOT EXISTS quick_commands (
 	sort_order    INTEGER DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS command_history (
+CREATE TABLE IF NOT EXISTS app_settings (
+	key           TEXT PRIMARY KEY,
+	value         TEXT NOT NULL,
+	updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+`
+
+const commandHistorySchemaNew = `
+CREATE TABLE IF NOT EXISTS command_history_new (
 	id            INTEGER PRIMARY KEY AUTOINCREMENT,
 	command       TEXT NOT NULL,
+	command_hash  TEXT NOT NULL DEFAULT '',
 	connection_id INTEGER REFERENCES connections(id),
-	executed_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+	host_key      TEXT NOT NULL DEFAULT '',
+	executed_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+	last_used_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+	use_count     INTEGER DEFAULT 1
 );
 `
