@@ -1,6 +1,18 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
 import { sessions, activeSessionId, closeSession } from '../../stores/sessions'
+import {
+  broadcastGroups,
+  activeGroupId,
+  getGroupForSession,
+  getGroupMembers,
+  isSessionBroadcastEnabled,
+  createGroup,
+  deleteGroup,
+  renameGroup,
+  addSessionToGroup,
+  removeSessionFromGroup,
+} from '../../stores/broadcastGroups'
 import TerminalTab from './TerminalTab.vue'
 import XTerminal from './XTerminal.vue'
 import QuickCommandBar from '../commands/QuickCommandBar.vue'
@@ -16,10 +28,31 @@ const activeSession = computed(() =>
   sessions.value.find(s => s.id === activeSessionId.value) ?? null
 )
 
+const activeGroup = computed(() => {
+  if (!activeSessionId.value) return undefined
+  return getGroupForSession(activeSessionId.value)
+})
+
+const connectedSessions = computed(() =>
+  sessions.value.filter(s => s.connected)
+)
+
 const splitMode = ref(false)
 const commandDraft = ref('')
 const quickPanelHeight = ref(116)
 const monitorMode = computed(() => props.activePanel === 'monitor')
+
+const groupMenuOpen = ref(false)
+const newGroupName = ref('')
+const editingGroupId = ref<string | null>(null)
+const editingGroupName = ref('')
+const groupMenuRef = ref<HTMLElement | null>(null)
+
+function handleClickOutside(event: MouseEvent) {
+  if (groupMenuRef.value && !groupMenuRef.value.contains(event.target as Node)) {
+    closeGroupMenu()
+  }
+}
 
 const visibleSessionIds = computed(() => {
   if (!splitMode.value || sessions.value.length <= 1) {
@@ -36,6 +69,14 @@ watch(() => props.activePanel, (panel) => {
   }
   if (panel === 'monitor') {
     openMonitor()
+  }
+})
+
+watch(groupMenuOpen, (open) => {
+  if (!open) {
+    editingGroupId.value = null
+    editingGroupName.value = ''
+    newGroupName.value = ''
   }
 })
 
@@ -69,11 +110,85 @@ function startQuickPanelResize(event: PointerEvent) {
 function resetQuickPanelHeight() {
   quickPanelHeight.value = 116
 }
+
+function toggleGroupMenu() {
+  groupMenuOpen.value = !groupMenuOpen.value
+}
+
+function closeGroupMenu() {
+  groupMenuOpen.value = false
+}
+
+function handleCreateGroup() {
+  const name = newGroupName.value.trim() || `Group ${broadcastGroups.value.length + 1}`
+  const group = createGroup(name)
+  if (activeSessionId.value) {
+    addSessionToGroup(activeSessionId.value, group.id)
+  }
+  newGroupName.value = ''
+  closeGroupMenu()
+}
+
+function handleAddSessionToGroup(groupId: string) {
+  if (activeSessionId.value) {
+    addSessionToGroup(activeSessionId.value, groupId)
+  }
+  closeGroupMenu()
+}
+
+function handleRemoveFromGroup() {
+  if (activeSessionId.value) {
+    removeSessionFromGroup(activeSessionId.value)
+  }
+  closeGroupMenu()
+}
+
+function handleDeleteGroup(groupId: string) {
+  if (window.confirm('Delete this broadcast group?')) {
+    deleteGroup(groupId)
+  }
+}
+
+function startEditGroup(groupId: string, groupName: string) {
+  editingGroupId.value = groupId
+  editingGroupName.value = groupName
+}
+
+function saveEditGroup() {
+  if (editingGroupId.value && editingGroupName.value.trim()) {
+    renameGroup(editingGroupId.value, editingGroupName.value.trim())
+  }
+  editingGroupId.value = null
+  editingGroupName.value = ''
+}
+
+function cancelEditGroup() {
+  editingGroupId.value = null
+  editingGroupName.value = ''
+}
+
+function getActiveGroupMembers() {
+  if (!activeSessionId.value) return []
+  const memberIds = getGroupMembers(activeSessionId.value)
+  return memberIds.map(id => sessions.value.find(s => s.id === id)).filter(Boolean)
+}
+
+function sessionInGroup(sessionId: string, groupId: string): boolean {
+  const group = broadcastGroups.value.find(g => g.id === groupId)
+  return group?.sessionIds.includes(sessionId) ?? false
+}
+
+onMounted(() => {
+  document.addEventListener('mousedown', handleClickOutside)
+})
+
+onUnmounted(() => {
+  document.removeEventListener('mousedown', handleClickOutside)
+})
 </script>
 
 <template>
   <div class="term-area" :style="terminalStyle">
-    <!-- Tab bar -->
     <div class="tab-bar">
       <TerminalTab
         v-for="s in sessions"
@@ -87,8 +202,141 @@ function resetQuickPanelHeight() {
         Double-click a connection to open a session
       </div>
       <div class="tab-spacer" />
-      <!-- Right-side tab bar actions -->
       <div class="tab-actions">
+        <div class="group-menu-wrap" ref="groupMenuRef">
+          <button
+            :class="['tab-action-btn', 'group-btn', { active: groupMenuOpen, hasGroup: !!activeGroup }]"
+            :style="activeGroup ? { borderColor: activeGroup.color } : {}"
+            :title="activeGroup ? `Broadcast Group: ${activeGroup.name}` : 'Manage broadcast groups'"
+            :disabled="connectedSessions.length < 2"
+            @click="toggleGroupMenu"
+          >
+            <span v-if="activeGroup" class="group-dot" :style="{ background: activeGroup.color }"></span>
+            <span v-else>📡</span>
+          </button>
+          <div v-if="groupMenuOpen" class="group-menu">
+            <div class="group-menu-header">
+              <span class="menu-title">Broadcast Groups</span>
+              <span class="menu-hint">Requires 2+ connected sessions</span>
+            </div>
+
+            <div v-if="activeGroup" class="group-menu-section">
+              <div class="section-label">Active Group</div>
+              <div class="group-item active-group-item">
+                <span class="group-color-dot" :style="{ background: activeGroup.color }"></span>
+                <div class="group-info">
+                  <span class="group-name">{{ activeGroup.name }}</span>
+                  <span class="group-count">{{ getActiveGroupMembers().length }} sessions</span>
+                </div>
+                <button
+                  class="group-action-btn"
+                  title="Leave group"
+                  @click.stop="handleRemoveFromGroup"
+                >
+                  ✕
+                </button>
+              </div>
+              <div class="group-members-list">
+                <div
+                  v-for="member in getActiveGroupMembers()"
+                  :key="member!.id"
+                  class="group-member-item"
+                >
+                  <span class="member-dot" :class="`env-${member!.env}`"></span>
+                  <span class="member-name">{{ member!.connectionName }}</span>
+                  <span
+                    v-if="isSessionBroadcastEnabled(member!.id)"
+                    class="member-status"
+                    title="Broadcast enabled"
+                  >
+                    📡
+                  </span>
+                  <span
+                    v-else
+                    class="member-status muted"
+                    title="Broadcast disabled"
+                  >
+                    🔇
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="broadcastGroups.length > 0" class="group-menu-section">
+              <div class="section-label">Existing Groups</div>
+              <div
+                v-for="group in broadcastGroups"
+                :key="group.id"
+                class="group-item"
+              >
+                <span class="group-color-dot" :style="{ background: group.color }"></span>
+                <template v-if="editingGroupId === group.id">
+                  <input
+                    v-model="editingGroupName"
+                    class="group-name-input"
+                    @keyup.enter="saveEditGroup"
+                    @keyup.esc="cancelEditGroup"
+                    @click.stop
+                    autofocus
+                  />
+                  <button class="group-action-btn" title="Save" @click.stop="saveEditGroup">✓</button>
+                  <button class="group-action-btn" title="Cancel" @click.stop="cancelEditGroup">✕</button>
+                </template>
+                <template v-else>
+                  <div class="group-info" @click="handleAddSessionToGroup(group.id)">
+                    <span class="group-name">{{ group.name }}</span>
+                    <span class="group-count">{{ group.sessionIds.length }} sessions</span>
+                  </div>
+                  <button
+                    v-if="activeSessionId && sessionInGroup(activeSessionId, group.id)"
+                    class="group-action-btn"
+                    title="Current"
+                    disabled
+                  >
+                    ●
+                  </button>
+                  <button
+                    class="group-action-btn"
+                    title="Rename group"
+                    @click.stop="startEditGroup(group.id, group.name)"
+                  >
+                    ✎
+                  </button>
+                  <button
+                    class="group-action-btn danger"
+                    title="Delete group"
+                    @click.stop="handleDeleteGroup(group.id)"
+                  >
+                    🗑
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <div class="group-menu-section">
+              <div class="section-label">Create New Group</div>
+              <div class="create-group-row">
+                <input
+                  v-model="newGroupName"
+                  class="group-name-input"
+                  placeholder="Group name..."
+                  @keyup.enter="handleCreateGroup"
+                />
+                <button
+                  class="create-group-btn"
+                  :disabled="connectedSessions.length < 2"
+                  @click="handleCreateGroup"
+                >
+                  + Create
+                </button>
+              </div>
+            </div>
+
+            <div v-if="connectedSessions.length < 2" class="group-menu-hint">
+              Open at least 2 connections to use broadcast groups
+            </div>
+          </div>
+        </div>
         <button
           :class="['tab-action-btn', { active: splitMode }]"
           title="Split terminals"
@@ -121,7 +369,6 @@ function resetQuickPanelHeight() {
         :session-id="activeSession?.id ?? null"
         :session-name="activeSession?.connectionName"
       />
-      <!-- Terminal panels (mounted, shown/hidden) -->
       <div
         v-show="!monitorMode"
         :class="['terminal-wrap', { split: splitMode && visibleSessionIds.length > 1 }]"
@@ -160,7 +407,6 @@ function resetQuickPanelHeight() {
       />
     </div>
 
-    <!-- Quick command pills -->
     <section
       v-if="!monitorMode"
       class="quick-panel"
@@ -188,13 +434,19 @@ function resetQuickPanelHeight() {
       <QuickCommandBar :active-session="activeSession" />
     </section>
 
-    <!-- Status bar -->
     <div class="status-bar">
       <template v-if="activeSession">
         <span class="env-dot" :class="`env-${activeSession.env}`" />
         <span class="status-text">{{ activeSession.connected ? 'connected' : 'disconnected' }}</span>
         <span class="status-sep">/</span>
         <span class="status-text">{{ activeSession.connectionName }}</span>
+        <template v-if="activeGroup">
+          <span class="status-sep">/</span>
+          <span class="group-status">
+            <span class="group-dot-small" :style="{ background: activeGroup.color }"></span>
+            {{ activeGroup.name }}
+          </span>
+        </template>
         <div class="status-spacer" />
         <span class="status-text">heartbeat 60s</span>
         <span class="status-sep">/</span>
@@ -240,6 +492,9 @@ function resetQuickPanelHeight() {
   padding: 0 10px;
   flex-shrink: 0;
 }
+.group-menu-wrap {
+  position: relative;
+}
 .tab-action-btn {
   min-width: 26px;
   height: 26px;
@@ -266,6 +521,218 @@ function resetQuickPanelHeight() {
   background: var(--highlight);
   color: var(--ink);
   border: 1.2px solid var(--ink);
+}
+.tab-action-btn.group-btn.hasGroup {
+  border: 1.5px solid;
+  border-style: dashed;
+}
+.group-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+.group-menu {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  margin-top: 4px;
+  min-width: 260px;
+  max-width: 320px;
+  background: var(--paper);
+  border: 1.2px solid var(--ink);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+  z-index: 100;
+  padding: 8px;
+}
+.group-menu-header {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 8px 8px;
+  border-bottom: 1px solid var(--faint);
+  margin-bottom: 8px;
+}
+.menu-title {
+  font-family: 'Caveat', cursive;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.menu-hint {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: var(--pencil);
+  opacity: 0.6;
+  margin-top: 2px;
+}
+.group-menu-section {
+  margin-bottom: 8px;
+}
+.section-label {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: var(--pencil);
+  opacity: 0.7;
+  padding: 4px 8px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.group-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 0.1s;
+}
+.group-item:hover {
+  background: var(--highlight);
+}
+.group-item.active-group-item {
+  background: rgba(43,42,40,0.04);
+  border: 1px dashed var(--faint);
+}
+.group-color-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.group-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.group-name {
+  font-family: 'Caveat', cursive;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.group-count {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: var(--pencil);
+  opacity: 0.6;
+}
+.group-action-btn {
+  width: 20px;
+  height: 20px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  font-size: 10px;
+  color: var(--pencil);
+  border-radius: 3px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.6;
+  flex-shrink: 0;
+}
+.group-action-btn:hover {
+  opacity: 1;
+  background: rgba(43,42,40,0.08);
+}
+.group-action-btn.danger:hover {
+  color: var(--env-prod);
+}
+.group-action-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.group-name-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  border: 1.2px solid var(--ink);
+  border-radius: 3px;
+  background: var(--paper);
+  color: var(--ink);
+  padding: 0 8px;
+  font-family: 'Caveat', cursive;
+  font-size: 14px;
+  outline: none;
+}
+.group-name-input::placeholder {
+  color: var(--pencil);
+  opacity: 0.5;
+}
+.create-group-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+}
+.create-group-btn {
+  height: 26px;
+  padding: 0 12px;
+  border: 1.2px solid var(--ink);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  font-family: 'Caveat', cursive;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.create-group-btn:hover:not(:disabled) {
+  background: var(--highlight);
+}
+.create-group-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.group-members-list {
+  margin-top: 4px;
+  padding-left: 18px;
+}
+.group-member-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 3px;
+}
+.group-member-item:hover {
+  background: rgba(43,42,40,0.04);
+}
+.member-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.member-name {
+  flex: 1;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.member-status {
+  font-size: 10px;
+  opacity: 0.8;
+}
+.member-status.muted {
+  opacity: 0.3;
+}
+.group-menu-hint {
+  padding: 8px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--pencil);
+  opacity: 0.6;
+  text-align: center;
 }
 .workspace {
   flex: 1;
@@ -417,6 +884,19 @@ function resetQuickPanelHeight() {
   font-family: 'Caveat', cursive;
   font-size: 13px;
   color: var(--faint);
+}
+.group-status {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-family: 'Caveat', cursive;
+  font-size: 13px;
+  color: var(--ink);
+}
+.group-dot-small {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
 }
 .status-spacer { flex: 1; }
 </style>
