@@ -13,12 +13,19 @@ import { openSession, sessions, activeSessionId, closeSession } from './stores/s
 import { applySettings } from './stores/uiSettings'
 import { connections, detectedHosts } from './stores/connections'
 import { matchShortcut } from './stores/keyboardShortcuts'
+import { isTerminalPanel } from './stores/workspace'
 import type { Connection } from './stores/connections'
 
 applySettings()
 
+function shouldHandleShortcut(): boolean {
+  return isTerminalPanel()
+}
+
 function handleGlobalKeydown(event: KeyboardEvent) {
-  const target = event.target as HTMLElement
+  if (!shouldHandleShortcut()) {
+    return
+  }
 
   if (matchShortcut(event, 'tab.new')) {
     event.preventDefault()
