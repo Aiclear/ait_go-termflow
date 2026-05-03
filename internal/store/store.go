@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -204,4 +205,317 @@ func (s *Store) AttachOrphanQuickCommands(toID int64) error {
 		toID,
 	)
 	return err
+}
+
+type CommandHistory struct {
+	ID           int64  `json:"id"`
+	Command      string `json:"command"`
+	ConnectionID int64  `json:"connectionId"`
+	HostKey      string `json:"hostKey"`
+	ExecutedAt   string `json:"executedAt"`
+	LastUsedAt   string `json:"lastUsedAt"`
+	UseCount     int    `json:"useCount"`
+}
+
+type CommandHistorySettings struct {
+	MaxHistoryItems     int  `json:"maxHistoryItems"`
+	ShareAcrossHosts    bool `json:"shareAcrossHosts"`
+	AutocompleteEnabled bool `json:"autocompleteEnabled"`
+}
+
+const DefaultMaxHistoryItems = 200
+
+func (s *Store) GetCommandHistorySettings() CommandHistorySettings {
+	settings := CommandHistorySettings{
+		MaxHistoryItems:     DefaultMaxHistoryItems,
+		ShareAcrossHosts:    false,
+		AutocompleteEnabled: true,
+	}
+
+	row := s.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'history:maxItems'`)
+	var maxItems string
+	if err := row.Scan(&maxItems); err == nil {
+		if n, ok := parseInt(maxItems); ok && n > 0 {
+			settings.MaxHistoryItems = n
+		}
+	}
+
+	row = s.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'history:shareAcrossHosts'`)
+	var share string
+	if err := row.Scan(&share); err == nil {
+		settings.ShareAcrossHosts = share == "true" || share == "1"
+	}
+
+	row = s.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'history:autocompleteEnabled'`)
+	var enabled string
+	if err := row.Scan(&enabled); err == nil {
+		settings.AutocompleteEnabled = enabled != "false" && enabled != "0"
+	}
+
+	return settings
+}
+
+func (s *Store) SaveCommandHistorySettings(settings CommandHistorySettings) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	_, err = tx.Exec(`INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+		VALUES ('history:maxItems', ?, CURRENT_TIMESTAMP)`,
+		formatInt(settings.MaxHistoryItems))
+	if err != nil {
+		return err
+	}
+
+	shareVal := "false"
+	if settings.ShareAcrossHosts {
+		shareVal = "true"
+	}
+	_, err = tx.Exec(`INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+		VALUES ('history:shareAcrossHosts', ?, CURRENT_TIMESTAMP)`,
+		shareVal)
+	if err != nil {
+		return err
+	}
+
+	enabledVal := "true"
+	if !settings.AutocompleteEnabled {
+		enabledVal = "false"
+	}
+	_, err = tx.Exec(`INSERT OR REPLACE INTO app_settings (key, value, updated_at)
+		VALUES ('history:autocompleteEnabled', ?, CURRENT_TIMESTAMP)`,
+		enabledVal)
+	if err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) SaveCommandHistoryItem(command string, connectionID int64, hostKey string) error {
+	if command == "" {
+		return nil
+	}
+	command = normalizeCommand(command)
+	if command == "" || len(command) < 2 {
+		return nil
+	}
+
+	cmdHash := commandHash(command)
+	settings := s.GetCommandHistorySettings()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	_, err = tx.Exec(`INSERT INTO command_history
+		(command, command_hash, connection_id, host_key, executed_at, last_used_at, use_count)
+		VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 1)
+		ON CONFLICT(host_key, command_hash) DO UPDATE SET
+		last_used_at = CURRENT_TIMESTAMP,
+		use_count = use_count + 1,
+		connection_id = excluded.connection_id`,
+		command, cmdHash, connectionID, hostKey)
+	if err != nil {
+		return err
+	}
+
+	err = s.pruneOldHistoryTx(tx, hostKey, settings.MaxHistoryItems, settings.ShareAcrossHosts)
+	if err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) GetCommandSuggestions(prefix string, connectionID int64, hostKey string, limit int) ([]CommandHistory, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 50 {
+		limit = 50
+	}
+
+	settings := s.GetCommandHistorySettings()
+	prefix = normalizeCommand(prefix)
+
+	var rows *sql.Rows
+	var err error
+
+	if settings.ShareAcrossHosts {
+		rows, err = s.db.Query(`
+			SELECT id, command, connection_id, host_key, executed_at, last_used_at, use_count
+			FROM command_history
+			WHERE command LIKE ?
+			ORDER BY use_count DESC, last_used_at DESC
+			LIMIT ?`,
+			prefix+"%", limit)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT id, command, connection_id, host_key, executed_at, last_used_at, use_count
+			FROM command_history
+			WHERE host_key = ? AND command LIKE ?
+			ORDER BY use_count DESC, last_used_at DESC
+			LIMIT ?`,
+			hostKey, prefix+"%", limit)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []CommandHistory
+	for rows.Next() {
+		var item CommandHistory
+		err := rows.Scan(
+			&item.ID, &item.Command, &item.ConnectionID, &item.HostKey,
+			&item.ExecutedAt, &item.LastUsedAt, &item.UseCount,
+		)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) GetRecentCommandHistory(hostKey string, limit int) ([]CommandHistory, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+
+	settings := s.GetCommandHistorySettings()
+	var rows *sql.Rows
+	var err error
+
+	if settings.ShareAcrossHosts {
+		rows, err = s.db.Query(`
+			SELECT id, command, connection_id, host_key, executed_at, last_used_at, use_count
+			FROM command_history
+			ORDER BY last_used_at DESC
+			LIMIT ?`, limit)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT id, command, connection_id, host_key, executed_at, last_used_at, use_count
+			FROM command_history
+			WHERE host_key = ?
+			ORDER BY last_used_at DESC
+			LIMIT ?`, hostKey, limit)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []CommandHistory
+	for rows.Next() {
+		var item CommandHistory
+		err := rows.Scan(
+			&item.ID, &item.Command, &item.ConnectionID, &item.HostKey,
+			&item.ExecutedAt, &item.LastUsedAt, &item.UseCount,
+		)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) ClearCommandHistory(hostKey string) error {
+	settings := s.GetCommandHistorySettings()
+	if settings.ShareAcrossHosts {
+		_, err := s.db.Exec(`DELETE FROM command_history`)
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM command_history WHERE host_key = ?`, hostKey)
+	return err
+}
+
+func (s *Store) pruneOldHistoryTx(tx *sql.Tx, hostKey string, maxItems int, shareAcrossHosts bool) error {
+	if maxItems <= 0 {
+		maxItems = DefaultMaxHistoryItems
+	}
+
+	var count int
+	var err error
+
+	if shareAcrossHosts {
+		err = tx.QueryRow(`SELECT COUNT(*) FROM command_history`).Scan(&count)
+	} else {
+		err = tx.QueryRow(`SELECT COUNT(*) FROM command_history WHERE host_key = ?`, hostKey).Scan(&count)
+	}
+
+	if err != nil {
+		return err
+	}
+
+	if count <= maxItems {
+		return nil
+	}
+
+	overage := count - maxItems + 10
+
+	if shareAcrossHosts {
+		_, err = tx.Exec(`
+			DELETE FROM command_history
+			WHERE id IN (
+				SELECT id FROM command_history
+				ORDER BY last_used_at ASC
+				LIMIT ?
+			)`, overage)
+	} else {
+		_, err = tx.Exec(`
+			DELETE FROM command_history
+			WHERE host_key = ? AND id IN (
+				SELECT id FROM command_history
+				WHERE host_key = ?
+				ORDER BY last_used_at ASC
+				LIMIT ?
+			)`, hostKey, hostKey, overage)
+	}
+
+	return err
+}
+
+func normalizeCommand(cmd string) string {
+	cmd = strings.TrimSpace(cmd)
+	cmd = strings.TrimLeft(cmd, " ")
+	cmd = strings.ReplaceAll(cmd, "\r", "")
+	cmd = strings.ReplaceAll(cmd, "\n", "")
+	return cmd
+}
+
+func commandHash(cmd string) string {
+	h := fnv1aHash(cmd)
+	return formatInt(h)
+}
+
+func fnv1aHash(s string) int {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return int(h & 0x7FFFFFFFFFFFFFFF)
+}
+
+func parseInt(s string) (int, bool) {
+	var n int
+	_, err := fmt.Sscanf(s, "%d", &n)
+	return n, err == nil
+}
+
+func formatInt(n int) string {
+	return fmt.Sprintf("%d", n)
 }
