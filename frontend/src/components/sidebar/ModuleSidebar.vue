@@ -35,6 +35,7 @@ async function observeConnection(conn: Connection) {
 const settingsNav = [
   { id: 'appearance', label: 'Appearance', meta: 'theme, colors, background' },
   { id: 'terminal', label: 'Terminal', meta: 'scrollback, paste behavior' },
+  { id: 'keyboard', label: 'Keyboard', meta: 'custom shortcuts' },
   { id: 'files', label: 'Files', meta: 'transfer defaults' },
   { id: 'commands', label: 'Commands', meta: 'execution and safety' },
   { id: 'security', label: 'SSH / Security', meta: 'keepalive, secrets' },

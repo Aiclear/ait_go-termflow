@@ -1,7 +1,19 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { clearBackgroundImage, defaultSettings, preferences, resetPreferences, setBackgroundImage, settings, updatePreferences, updateSettings } from '../../stores/uiSettings'
 import { settingsSection } from '../../stores/workspace'
+import {
+  getAllShortcuts,
+  getActionLabel,
+  getDefaultShortcut,
+  resetAllShortcuts,
+  resetShortcut,
+  updateShortcut,
+  shortcutGroups,
+  formatShortcut,
+  type ShortcutConfig,
+  type ShortcutAction,
+} from '../../stores/keyboardShortcuts'
 import bgInkPaper from '../../assets/images/bg-ink-paper.png'
 import bgOpsMap from '../../assets/images/bg-ops-map.png'
 import bgPaperGrid from '../../assets/images/bg-paper-grid.png'
@@ -54,6 +66,7 @@ const title = computed(() => {
   const names: Record<string, string> = {
     appearance: 'Appearance',
     terminal: 'Terminal',
+    keyboard: 'Keyboard Shortcuts',
     files: 'Files',
     commands: 'Commands',
     security: 'SSH / Security',
@@ -61,6 +74,97 @@ const title = computed(() => {
   }
   return names[settingsSection.value] ?? 'Settings'
 })
+
+const editingShortcut = ref<ShortcutAction | null>(null)
+const isListeningForKey = ref(false)
+
+const shortcutsByGroup = computed(() => {
+  const allShortcuts = getAllShortcuts()
+  const result: Record<string, ShortcutConfig[]> = {}
+  for (const group of shortcutGroups) {
+    result[group.label] = group.actions
+      .map(action => allShortcuts.find(s => s.action === action))
+      .filter(Boolean) as ShortcutConfig[]
+  }
+  return result
+})
+
+function toggleShortcut(shortcut: ShortcutConfig) {
+  updateShortcut(shortcut.action, { enabled: !shortcut.enabled })
+}
+
+function startEditShortcut(shortcut: ShortcutConfig) {
+  editingShortcut.value = shortcut.action
+  isListeningForKey.value = false
+}
+
+function cancelEditShortcut() {
+  editingShortcut.value = null
+  isListeningForKey.value = false
+}
+
+function startListeningForKeys() {
+  isListeningForKey.value = true
+}
+
+function handleKeyCapture(event: KeyboardEvent) {
+  if (!editingShortcut.value || !isListeningForKey.value) return
+
+  event.preventDefault()
+  event.stopPropagation()
+
+  if (event.key === 'Escape') {
+    cancelEditShortcut()
+    return
+  }
+
+  if (event.key === 'Tab' || event.key === 'Enter') {
+    if (editingShortcut.value) {
+      const currentShortcut = getAllShortcuts().find(s => s.action === editingShortcut.value)
+      if (currentShortcut) {
+        updateShortcut(editingShortcut.value, {
+          key: event.key,
+          ctrlKey: event.ctrlKey,
+          shiftKey: event.shiftKey,
+          altKey: event.altKey,
+          metaKey: event.metaKey,
+        })
+      }
+    }
+    cancelEditShortcut()
+    return
+  }
+
+  if (['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) {
+    return
+  }
+
+  if (editingShortcut.value) {
+    const currentShortcut = getAllShortcuts().find(s => s.action === editingShortcut.value)
+    if (currentShortcut) {
+      updateShortcut(editingShortcut.value, {
+        key: event.key,
+        ctrlKey: event.ctrlKey,
+        shiftKey: event.shiftKey,
+        altKey: event.altKey,
+        metaKey: event.metaKey,
+      })
+    }
+  }
+  cancelEditShortcut()
+}
+
+function resetSingleShortcut(shortcut: ShortcutConfig) {
+  resetShortcut(shortcut.action)
+}
+
+function getDefaultShortcutDisplay(shortcut: ShortcutConfig): string {
+  const defaultConfig = getDefaultShortcut(shortcut.action)
+  if (defaultConfig) {
+    return formatShortcut(defaultConfig)
+  }
+  return formatShortcut(shortcut)
+}
 
 async function chooseBackground(event: Event) {
   const input = event.target as HTMLInputElement
@@ -133,7 +237,17 @@ function averageImageColor(src: string): Promise<{ r: number; g: number; b: numb
         <h1 class="wf-label">{{ title }}</h1>
         <p>Configure TermFlow behavior without crowding the sidebar.</p>
       </div>
-      <button v-if="settingsSection !== 'about'" class="reset-btn" @click="settingsSection === 'appearance' ? resetAppearance() : resetPreferences()">
+      <button
+        v-if="settingsSection !== 'about'"
+        class="reset-btn"
+        @click="
+          settingsSection === 'appearance'
+            ? resetAppearance()
+            : settingsSection === 'keyboard'
+            ? resetAllShortcuts()
+            : resetPreferences()
+        "
+      >
         Reset section
       </button>
     </header>
@@ -207,6 +321,81 @@ function averageImageColor(src: string): Promise<{ r: number; g: number; b: numb
         <h2>Encoding</h2>
         <div class="static-row"><span>Default encoding</span><strong>utf-8</strong></div>
         <div class="static-row"><span>Heartbeat</span><strong>{{ preferences.keepaliveSeconds }}s</strong></div>
+      </div>
+    </section>
+
+    <section v-else-if="settingsSection === 'keyboard'" class="settings-grid" @keydown="handleKeyCapture">
+      <div
+        v-for="(shortcuts, groupLabel) in shortcutsByGroup"
+        :key="groupLabel"
+        class="settings-card wide shortcut-group"
+      >
+        <h2>{{ groupLabel }}</h2>
+        <div class="shortcut-list">
+          <div
+            v-for="shortcut in shortcuts"
+            :key="shortcut.action"
+            class="shortcut-row"
+            :class="{ disabled: !shortcut.enabled }"
+          >
+            <div class="shortcut-info">
+              <span class="shortcut-label">{{ getActionLabel(shortcut.action) }}</span>
+              <span class="shortcut-default" v-if="formatShortcut(shortcut) !== getDefaultShortcutDisplay(shortcut)">
+                Default: {{ getDefaultShortcutDisplay(shortcut) }}
+              </span>
+            </div>
+            <div class="shortcut-actions">
+              <div
+                v-if="editingShortcut === shortcut.action"
+                class="shortcut-edit"
+              >
+                <button
+                  v-if="!isListeningForKey"
+                  type="button"
+                  class="capture-btn"
+                  @click="startListeningForKeys"
+                >
+                  Click to capture
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="listening-btn"
+                >
+                  Press keys...
+                </button>
+                <button type="button" class="cancel-btn" @click="cancelEditShortcut">×</button>
+              </div>
+              <template v-else>
+                <button
+                  type="button"
+                  class="shortcut-key"
+                  :class="{ 'key-disabled': !shortcut.enabled }"
+                  @click="startEditShortcut(shortcut)"
+                >
+                  {{ formatShortcut(shortcut) }}
+                </button>
+                <button
+                  type="button"
+                  class="toggle-btn"
+                  :class="{ active: shortcut.enabled }"
+                  @click="toggleShortcut(shortcut)"
+                  :title="shortcut.enabled ? 'Disable' : 'Enable'"
+                >
+                  {{ shortcut.enabled ? 'On' : 'Off' }}
+                </button>
+                <button
+                  type="button"
+                  class="reset-single-btn"
+                  @click="resetSingleShortcut(shortcut)"
+                  title="Reset to default"
+                >
+                  ↺
+                </button>
+              </template>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -439,5 +628,180 @@ button:hover,
 }
 .terminal-preview strong {
   color: var(--remote-folder-color);
+}
+
+.shortcut-group {
+  padding-bottom: 8px;
+}
+
+.shortcut-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(28, 27, 25, 0.03);
+  transition: background 0.1s;
+}
+
+.shortcut-row:hover {
+  background: rgba(28, 27, 25, 0.06);
+}
+
+.shortcut-row.disabled {
+  opacity: 0.5;
+}
+
+.shortcut-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shortcut-label {
+  font-family: 'Kalam', cursive;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.shortcut-default {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: var(--pencil);
+}
+
+.shortcut-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.shortcut-edit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.shortcut-key {
+  min-height: 28px;
+  padding: 4px 12px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  border: 1.2px solid var(--faint);
+  border-radius: 4px;
+  background: var(--paper-sidebar);
+  color: var(--ink);
+  cursor: pointer;
+  transition: all 0.1s;
+}
+
+.shortcut-key:hover {
+  border-color: var(--ink);
+  background: var(--highlight);
+}
+
+.shortcut-key.key-disabled {
+  background: transparent;
+  color: var(--pencil);
+}
+
+.toggle-btn {
+  min-width: 40px;
+  min-height: 26px;
+  padding: 2px 8px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  border: 1.2px solid var(--faint);
+  border-radius: 4px;
+  background: var(--paper-sidebar);
+  color: var(--pencil);
+  cursor: pointer;
+  transition: all 0.1s;
+}
+
+.toggle-btn:hover {
+  border-color: var(--ink);
+}
+
+.toggle-btn.active {
+  background: var(--highlight);
+  border-color: var(--ink);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.reset-single-btn {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 2px 6px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  border: 1.2px solid var(--faint);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--pencil);
+  cursor: pointer;
+  transition: all 0.1s;
+}
+
+.reset-single-btn:hover {
+  border-color: var(--ink);
+  background: var(--highlight);
+  color: var(--ink);
+}
+
+.capture-btn {
+  min-height: 26px;
+  padding: 4px 12px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  border: 1.2px solid var(--ink);
+  border-radius: 4px;
+  background: var(--highlight);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.listening-btn {
+  min-height: 26px;
+  padding: 4px 12px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  border: 1.2px solid var(--env-dev);
+  border-radius: 4px;
+  background: rgba(92, 242, 165, 0.15);
+  color: var(--env-dev);
+  cursor: default;
+  animation: pulse 1s infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.6; }
+}
+
+.cancel-btn {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 14px;
+  border: 1px solid var(--faint);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--pencil);
+  cursor: pointer;
+}
+
+.cancel-btn:hover {
+  border-color: var(--env-prod);
+  color: var(--env-prod);
+  background: rgba(255, 100, 100, 0.1);
 }
 </style>
