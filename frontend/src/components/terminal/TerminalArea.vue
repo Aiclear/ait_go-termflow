@@ -1,14 +1,22 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, ref, watch, nextTick } from 'vue'
 import { sessions, activeSessionId, closeSession } from '../../stores/sessions'
 import TerminalTab from './TerminalTab.vue'
 import XTerminal from './XTerminal.vue'
 import QuickCommandBar from '../commands/QuickCommandBar.vue'
 import SftpDrawer from './SftpDrawer.vue'
 import MonitorPanel from './MonitorPanel.vue'
+import CommandAutocomplete from './CommandAutocomplete.vue'
 import { terminalStyle } from '../../stores/uiSettings'
 import { filePathRequest, monitorOpen, openFiles, openMonitor, sftpOpen } from '../../stores/workspace'
 import { sendCommandToSession } from '../../stores/terminalBridge'
+import {
+  getSuggestions,
+  recordCommand,
+  loadHistorySettings,
+  isAutocompleteEnabled,
+  type CommandHistoryItem,
+} from '../../stores/commandHistory'
 
 const props = defineProps<{ activePanel?: string }>()
 
@@ -20,6 +28,17 @@ const splitMode = ref(false)
 const commandDraft = ref('')
 const quickPanelHeight = ref(116)
 const monitorMode = computed(() => props.activePanel === 'monitor')
+
+const autocompleteRef = ref<InstanceType<typeof CommandAutocomplete>>()
+const autocompleteVisible = ref(false)
+const autocompleteSuggestions = ref<CommandHistoryItem[]>([])
+const autocompleteSelectedIndex = ref(0)
+let autocompleteDebounceTimer: number | null = null
+let autocompleteEnabled = true
+
+loadHistorySettings().then(settings => {
+  autocompleteEnabled = settings.autocompleteEnabled
+})
 
 const visibleSessionIds = computed(() => {
   if (!splitMode.value || sessions.value.length <= 1) {
@@ -39,12 +58,105 @@ watch(() => props.activePanel, (panel) => {
   }
 })
 
-function submitCommandDraft() {
+watch(commandDraft, async (newValue) => {
+  if (!autocompleteEnabled || !activeSession.value) {
+    autocompleteVisible.value = false
+    return
+  }
+
+  const trimmed = newValue.trim()
+  
+  if (trimmed.length < 2) {
+    autocompleteVisible.value = false
+    return
+  }
+
+  if (autocompleteDebounceTimer) {
+    clearTimeout(autocompleteDebounceTimer)
+  }
+
+  autocompleteDebounceTimer = window.setTimeout(async () => {
+    try {
+      const suggestions = await getSuggestions(activeSession.value!.id, trimmed, 10)
+      autocompleteSuggestions.value = suggestions
+      autocompleteSelectedIndex.value = 0
+      autocompleteVisible.value = suggestions.length > 0
+    } catch (e) {
+      console.warn('autocomplete fetch failed:', e)
+      autocompleteVisible.value = false
+    }
+  }, 150)
+})
+
+async function submitCommandDraft() {
   const command = commandDraft.value.trim()
   if (!command || !activeSession.value?.connected) return
+  
   if (sendCommandToSession(activeSession.value.id, command, true)) {
+    await recordCommand(activeSession.value.id, command)
     commandDraft.value = ''
+    autocompleteVisible.value = false
   }
+}
+
+function handleCommandInputKeydown(event: KeyboardEvent) {
+  if (autocompleteVisible.value && autocompleteRef.value) {
+    autocompleteRef.value.handleKeyDown(event)
+  }
+}
+
+function selectAutocompleteItem(item: CommandHistoryItem) {
+  const currentDraft = commandDraft.value
+  const prefixMatch = findLongestPrefix(currentDraft.trim(), item.command)
+  
+  if (prefixMatch.length > 0) {
+    const suffix = item.command.slice(prefixMatch.length)
+    commandDraft.value = currentDraft + suffix
+  } else {
+    commandDraft.value = item.command
+  }
+  
+  autocompleteVisible.value = false
+  
+  nextTick(() => {
+    const input = document.querySelector('.command-entry input') as HTMLInputElement
+    if (input) {
+      input.focus()
+      input.selectionStart = input.value.length
+      input.selectionEnd = input.value.length
+    }
+  })
+}
+
+function closeAutocomplete() {
+  autocompleteVisible.value = false
+}
+
+function navigateAutocomplete(direction: 'up' | 'down') {
+  const total = autocompleteSuggestions.value.length
+  if (total === 0) return
+  
+  if (direction === 'up') {
+    autocompleteSelectedIndex.value = (autocompleteSelectedIndex.value - 1 + total) % total
+  } else {
+    autocompleteSelectedIndex.value = (autocompleteSelectedIndex.value + 1) % total
+  }
+}
+
+function findLongestPrefix(input: string, suggestion: string): string {
+  const lowerInput = input.toLowerCase()
+  const lowerSuggestion = suggestion.toLowerCase()
+  
+  if (lowerSuggestion.startsWith(lowerInput)) {
+    return suggestion.slice(0, input.length)
+  }
+  
+  let matchLen = 0
+  const maxLen = Math.min(lowerInput.length, lowerSuggestion.length)
+  while (matchLen < maxLen && lowerInput[matchLen] === lowerSuggestion[matchLen]) {
+    matchLen++
+  }
+  return suggestion.slice(0, matchLen)
 }
 
 function startQuickPanelResize(event: PointerEvent) {
@@ -176,13 +288,26 @@ function resetQuickPanelHeight() {
       </div>
       <form v-if="activeSession" class="command-entry" @submit.prevent="submitCommandDraft">
         <span class="entry-prefix">{{ activeSession.connectionName }}</span>
-        <input
-          v-model="commandDraft"
-          :disabled="!activeSession.connected"
-          spellcheck="false"
-          autocomplete="off"
-          :placeholder="activeSession.connected ? 'Paste or type a command, edit it, then press Enter' : 'Session is closed'"
-        />
+        <div class="command-input-wrap">
+          <input
+            v-model="commandDraft"
+            :disabled="!activeSession.connected"
+            spellcheck="false"
+            autocomplete="off"
+            :placeholder="activeSession.connected ? 'Paste or type a command, edit it, then press Enter' : 'Session is closed'"
+            @keydown="handleCommandInputKeydown"
+          />
+          <CommandAutocomplete
+            ref="autocompleteRef"
+            :visible="autocompleteVisible"
+            :suggestions="autocompleteSuggestions"
+            :prefix="commandDraft.trim()"
+            :selected-index="autocompleteSelectedIndex"
+            @select="selectAutocompleteItem"
+            @close="closeAutocomplete"
+            @navigate="navigateAutocomplete"
+          />
+        </div>
         <button type="submit" :disabled="!activeSession.connected || !commandDraft.trim()">Run</button>
       </form>
       <QuickCommandBar :active-session="activeSession" />
@@ -339,7 +464,7 @@ function resetQuickPanelHeight() {
 .command-entry {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
+  align-items: start;
   gap: 8px;
   padding: 8px 12px;
   border-top: none;
@@ -354,8 +479,14 @@ function resetQuickPanelHeight() {
   color: var(--pencil);
   font-family: 'JetBrains Mono', monospace;
   font-size: 11px;
+  padding-top: 8px;
+}
+.command-input-wrap {
+  position: relative;
+  min-width: 0;
 }
 .command-entry input {
+  width: 100%;
   min-width: 0;
   height: 30px;
   border: 1.2px dashed var(--pencil);
@@ -366,6 +497,7 @@ function resetQuickPanelHeight() {
   padding: 0 10px;
   font-family: 'JetBrains Mono', monospace;
   font-size: 12px;
+  box-sizing: border-box;
 }
 .command-entry input:focus {
   border-color: var(--ink);

@@ -28,7 +28,22 @@ CREATE TABLE IF NOT EXISTS quick_commands (
 CREATE TABLE IF NOT EXISTS command_history (
 	id            INTEGER PRIMARY KEY AUTOINCREMENT,
 	command       TEXT NOT NULL,
+	command_hash  TEXT NOT NULL,
 	connection_id INTEGER REFERENCES connections(id),
-	executed_at   DATETIME DEFAULT CURRENT_TIMESTAMP
+	host_key      TEXT NOT NULL,
+	executed_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+	last_used_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+	use_count     INTEGER DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_command_history_host ON command_history(host_key);
+CREATE INDEX IF NOT EXISTS idx_command_history_connection ON command_history(connection_id);
+CREATE INDEX IF NOT EXISTS idx_command_history_last_used ON command_history(last_used_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_command_history_unique ON command_history(host_key, command_hash);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+	key           TEXT PRIMARY KEY,
+	value         TEXT NOT NULL,
+	updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 `

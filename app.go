@@ -27,12 +27,14 @@ import (
 )
 
 type App struct {
-	ctx       context.Context
-	db        *store.Store
-	sshMgr    *ssh.Manager
-	uploadMu  sync.Mutex
-	uploads   map[string]*uploadTransfer
-	transferN uint64
+	ctx           context.Context
+	db            *store.Store
+	sshMgr        *ssh.Manager
+	uploadMu      sync.Mutex
+	uploads       map[string]*uploadTransfer
+	transferN     uint64
+	sessionInfoMu sync.RWMutex
+	sessionToConn map[string]sessionConnection
 }
 
 type uploadTransfer struct {
@@ -43,8 +45,17 @@ type uploadTransfer struct {
 	pipe    *io.PipeWriter
 }
 
+type sessionConnection struct {
+	connectionID int64
+	hostKey      string
+}
+
 func NewApp() *App {
-	return &App{sshMgr: ssh.NewManager(), uploads: make(map[string]*uploadTransfer)}
+	return &App{
+		sshMgr:        ssh.NewManager(),
+		uploads:       make(map[string]*uploadTransfer),
+		sessionToConn: make(map[string]sessionConnection),
+	}
 }
 
 func (a *App) startup(ctx context.Context) {
@@ -245,7 +256,23 @@ func (a *App) SSHConnect(connID int64) (ConnectResult, error) {
 		return ConnectResult{}, fmt.Errorf("connect to %s: %w", c.Host, err)
 	}
 	a.sshMgr.Add(id, sess)
+
+	hostKey := buildHostKey(c)
+	a.sessionInfoMu.Lock()
+	a.sessionToConn[id] = sessionConnection{
+		connectionID: connID,
+		hostKey:      hostKey,
+	}
+	a.sessionInfoMu.Unlock()
+
 	return ConnectResult{SessionID: id}, nil
+}
+
+func buildHostKey(c store.Connection) string {
+	if isWSLConnection(c) {
+		return "wsl:" + c.WSLDistro
+	}
+	return fmt.Sprintf("%s@%s:%d", c.User, c.Host, c.Port)
 }
 
 func isWSLConnection(c store.Connection) bool {
@@ -305,6 +332,9 @@ func (a *App) SSHDisconnect(sessionID string) error {
 	}
 	err := sess.Close()
 	a.sshMgr.Remove(sessionID)
+	a.sessionInfoMu.Lock()
+	delete(a.sessionToConn, sessionID)
+	a.sessionInfoMu.Unlock()
 	return err
 }
 
@@ -1327,4 +1357,51 @@ func isRunningInsideWSL() bool {
 	}
 	version := strings.ToLower(string(data))
 	return strings.Contains(version, "microsoft") || strings.Contains(version, "wsl")
+}
+
+func (a *App) HistoryGetSettings() store.CommandHistorySettings {
+	return a.db.GetCommandHistorySettings()
+}
+
+func (a *App) HistorySaveSettings(settings store.CommandHistorySettings) error {
+	return a.db.SaveCommandHistorySettings(settings)
+}
+
+func (a *App) HistoryRecordCommand(sessionID string, command string) error {
+	info, ok := a.getSessionInfo(sessionID)
+	if !ok {
+		return fmt.Errorf("session %q not found", sessionID)
+	}
+	return a.db.SaveCommandHistoryItem(command, info.connectionID, info.hostKey)
+}
+
+func (a *App) HistoryGetSuggestions(sessionID string, prefix string, limit int) ([]store.CommandHistory, error) {
+	info, ok := a.getSessionInfo(sessionID)
+	if !ok {
+		return nil, fmt.Errorf("session %q not found", sessionID)
+	}
+	return a.db.GetCommandSuggestions(prefix, info.connectionID, info.hostKey, limit)
+}
+
+func (a *App) HistoryGetRecent(sessionID string, limit int) ([]store.CommandHistory, error) {
+	info, ok := a.getSessionInfo(sessionID)
+	if !ok {
+		return nil, fmt.Errorf("session %q not found", sessionID)
+	}
+	return a.db.GetRecentCommandHistory(info.hostKey, limit)
+}
+
+func (a *App) HistoryClear(sessionID string) error {
+	info, ok := a.getSessionInfo(sessionID)
+	if !ok {
+		return fmt.Errorf("session %q not found", sessionID)
+	}
+	return a.db.ClearCommandHistory(info.hostKey)
+}
+
+func (a *App) getSessionInfo(sessionID string) (sessionConnection, bool) {
+	a.sessionInfoMu.RLock()
+	defer a.sessionInfoMu.RUnlock()
+	info, ok := a.sessionToConn[sessionID]
+	return info, ok
 }

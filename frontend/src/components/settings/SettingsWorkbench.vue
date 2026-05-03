@@ -1,11 +1,34 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { clearBackgroundImage, defaultSettings, preferences, resetPreferences, setBackgroundImage, settings, updatePreferences, updateSettings } from '../../stores/uiSettings'
 import { settingsSection } from '../../stores/workspace'
+import {
+  loadHistorySettings,
+  saveHistorySettings,
+  historySettings,
+  type CommandHistorySettings,
+} from '../../stores/commandHistory'
 import bgInkPaper from '../../assets/images/bg-ink-paper.png'
 import bgOpsMap from '../../assets/images/bg-ops-map.png'
 import bgPaperGrid from '../../assets/images/bg-paper-grid.png'
 import bgHologramPhone from '../../assets/images/bg-hologram-phone.png'
+
+const localHistorySettings = ref<CommandHistorySettings>({
+  maxHistoryItems: 200,
+  shareAcrossHosts: false,
+  autocompleteEnabled: true,
+})
+
+onMounted(async () => {
+  const settings = await loadHistorySettings()
+  localHistorySettings.value = { ...settings }
+})
+
+async function updateHistorySettings(changes: Partial<CommandHistorySettings>) {
+  localHistorySettings.value = { ...localHistorySettings.value, ...changes }
+  await saveHistorySettings(localHistorySettings.value)
+  historySettings.value = { ...localHistorySettings.value }
+}
 
 const builtInBackgrounds = [
   {
@@ -241,6 +264,36 @@ function averageImageColor(src: string): Promise<{ r: number; g: number; b: numb
         <label class="check-row">
           <input type="checkbox" :checked="preferences.dangerousCommandConfirm" @change="updatePreferences({ dangerousCommandConfirm: ($event.target as HTMLInputElement).checked })" />
           <span>Confirm destructive commands</span>
+        </label>
+      </div>
+      <div class="settings-card">
+        <h2>Command History & Autocomplete</h2>
+        <label class="field">
+          <span>Max history items per host</span>
+          <input
+            type="number"
+            min="50"
+            max="2000"
+            step="50"
+            :value="localHistorySettings.maxHistoryItems"
+            @input="updateHistorySettings({ maxHistoryItems: Number(($event.target as HTMLInputElement).value) })"
+          />
+        </label>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            :checked="localHistorySettings.autocompleteEnabled"
+            @change="updateHistorySettings({ autocompleteEnabled: ($event.target as HTMLInputElement).checked })"
+          />
+          <span>Enable command autocomplete</span>
+        </label>
+        <label class="check-row">
+          <input
+            type="checkbox"
+            :checked="localHistorySettings.shareAcrossHosts"
+            @change="updateHistorySettings({ shareAcrossHosts: ($event.target as HTMLInputElement).checked })"
+          />
+          <span>Share command history across all hosts</span>
         </label>
       </div>
     </section>
