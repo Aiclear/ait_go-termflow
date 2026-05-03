@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import type { store } from '../../wailsjs/go/models'
+import { cleanupGroupForClosedSession } from './broadcastGroups'
 
 export type Connection = store.Connection
 
@@ -51,6 +52,7 @@ export async function closeSession(id: string) {
   } catch (e) {
     console.warn('disconnect error:', e)
   } finally {
+    cleanupGroupForClosedSession(id)
     sessions.value = sessions.value.filter(s => s.id !== id)
     if (activeSessionId.value === id) {
       activeSessionId.value = sessions.value[0]?.id ?? null
