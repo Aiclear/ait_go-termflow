@@ -6,6 +6,7 @@ import { EventsOff, EventsOn } from '../../../wailsjs/runtime/runtime'
 import { registerTerminalWriter } from '../../stores/terminalBridge'
 import { markSessionClosed } from '../../stores/sessions'
 import { settings } from '../../stores/uiSettings'
+import { matchShortcut } from '../../stores/keyboardShortcuts'
 import '@xterm/xterm/css/xterm.css'
 
 const props = defineProps<{ sessionId: string }>()
@@ -164,6 +165,29 @@ function handleTerminalKey(event: KeyboardEvent) {
   const key = event.key.toLowerCase()
   const ctrlOrMeta = event.ctrlKey || event.metaKey
 
+  if (matchShortcut(event, 'terminal.copy')) {
+    const selectedText = term.getSelection()
+    if (selectedText) {
+      copyText(selectedText)
+    }
+    return false
+  }
+
+  if (matchShortcut(event, 'terminal.paste')) {
+    pasteClipboardFromKeyboard(event)
+    return false
+  }
+
+  if (matchShortcut(event, 'terminal.clear')) {
+    term.clear()
+    return false
+  }
+
+  if (matchShortcut(event, 'terminal.selectAll')) {
+    term.selectAll()
+    return false
+  }
+
   if (ctrlOrMeta && key === 'c') {
     const selectedText = term.getSelection()
     if (selectedText) {
@@ -174,19 +198,6 @@ function handleTerminalKey(event: KeyboardEvent) {
   }
 
   if (ctrlOrMeta && key === 'v') {
-    pasteClipboardFromKeyboard(event)
-    return false
-  }
-
-  if (ctrlOrMeta && event.shiftKey && key === 'c') {
-    const selectedText = term.getSelection()
-    if (selectedText) {
-      copyText(selectedText)
-    }
-    return false
-  }
-
-  if (ctrlOrMeta && event.shiftKey && key === 'v') {
     pasteClipboardFromKeyboard(event)
     return false
   }

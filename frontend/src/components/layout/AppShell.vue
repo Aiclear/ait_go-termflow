@@ -1,20 +1,11 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
 import ActivityRail from './ActivityRail.vue'
-import { activePanelRequest } from '../../stores/workspace'
-
-const activePanel = ref('connections')
-
-watch(activePanelRequest, request => {
-  if (request?.panel) {
-    activePanel.value = request.panel
-  }
-})
+import { activePanel, selectActivePanel } from '../../stores/workspace'
 </script>
 
 <template>
   <div class="shell">
-    <ActivityRail :active-panel="activePanel" @change="activePanel = $event" />
+    <ActivityRail :active-panel="activePanel" @change="selectActivePanel" />
     <aside class="sidebar">
       <slot name="sidebar" :panel="activePanel" />
     </aside>
