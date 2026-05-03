@@ -476,6 +476,8 @@ onUnmounted(() => {
   overflow-x: auto;
   flex-shrink: 0;
   align-items: stretch;
+  position: relative;
+  z-index: 100;
 }
 .tab-hint {
   display: flex;
@@ -494,6 +496,7 @@ onUnmounted(() => {
 }
 .group-menu-wrap {
   position: relative;
+  z-index: 1000;
 }
 .tab-action-btn {
   min-width: 26px;
@@ -541,8 +544,8 @@ onUnmounted(() => {
   background: var(--paper);
   border: 1.2px solid var(--ink);
   border-radius: 6px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
-  z-index: 100;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+  z-index: 9999;
   padding: 8px;
 }
 .group-menu-header {
