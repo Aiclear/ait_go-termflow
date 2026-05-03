@@ -3,7 +3,7 @@ import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { EventsOff, EventsOn } from '../../../wailsjs/runtime/runtime'
-import { registerTerminalWriter } from '../../stores/terminalBridge'
+import { registerTerminalWriter, sendRawInputToSession } from '../../stores/terminalBridge'
 import { markSessionClosed } from '../../stores/sessions'
 import { settings } from '../../stores/uiSettings'
 import '@xterm/xterm/css/xterm.css'
@@ -70,7 +70,7 @@ onMounted(() => {
         term.write(data)
       }
     } else {
-      sendRemoteInput(data)
+      sendRawInputToSession(props.sessionId, data)
     }
   })
   disposeDataInput = () => dataInput.dispose()
@@ -209,7 +209,7 @@ async function pasteClipboard() {
       if (isPreview) {
         term.write(text)
       } else {
-        sendRemoteInput(text)
+        sendRawInputToSession(props.sessionId, text)
       }
     }
   } catch (e) {
